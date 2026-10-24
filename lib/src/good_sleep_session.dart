@@ -52,11 +52,11 @@ class GoodSleepSession {
   }
 
   final void Function(
-      String level,
-      String code,
-      String message, [
-      Map<String, dynamic>? data,
-      ])? onLog;
+    String level,
+    String code,
+    String message, [
+    Map<String, dynamic>? data,
+  ])? onLog;
 
   static const MethodChannel _method = MethodChannel(kGoodSleepMethodChannel);
   static const EventChannel _events = EventChannel(kGoodSleepEventChannel);
@@ -88,7 +88,7 @@ class GoodSleepSession {
       Permission.locationWhenInUse,
     ].request();
     return statuses.values.every(
-          (s) => s.isGranted || s.isLimited || s.isRestricted,
+      (s) => s.isGranted || s.isLimited || s.isRestricted,
     );
   }
 
@@ -258,7 +258,7 @@ class GoodSleepSession {
 
   Future<dynamic> getBattery() => _invoke('getBattery');
 
-  /// Start realtime and append spo2 (`spo2,pr`) + wave (`wave`) CSV lines.
+  /// Start realtime and append spo2 (`Spo2,PR`) + wave (`wave`) CSV lines.
   Future<({String spo2Path, String wavePath})> startRealtimeRecording({
     String? spo2Path,
     String? wavePath,
@@ -272,6 +272,13 @@ class GoodSleepSession {
     await _waveFile!.create(recursive: true);
     _spo2Sink = _spo2File!.openWrite(mode: FileMode.append);
     _waveSink = _waveFile!.openWrite(mode: FileMode.append);
+    // Header on first chunk only — write once when the file is empty.
+    if (await _spo2File!.length() == 0) {
+      _spo2Sink!.write('Spo2,PR\n');
+    }
+    if (await _waveFile!.length() == 0) {
+      _waveSink!.write('wave\n');
+    }
     spo2RowCount = 0;
     waveRowCount = 0;
     _recordingStart = DateTime.now();
