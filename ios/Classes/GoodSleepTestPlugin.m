@@ -185,6 +185,11 @@
   if (!self.eventSink) return;
   NSString *waveData = waveDic[@"pulseWave"];
   self.eventSink([NSString stringWithFormat:@"waveData,%@", waveData]);
+  // Contec SDK puts probe/finger flag in "state" (legacy Sleepcare used the same key).
+  id state = waveDic[@"state"];
+  if (state != nil) {
+    self.eventSink([NSString stringWithFormat:@"fingerOut,%@", state]);
+  }
 }
 
 @end
