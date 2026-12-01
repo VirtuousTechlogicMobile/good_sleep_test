@@ -58,6 +58,9 @@ class GoodSleepSession {
     Map<String, dynamic>? data,
   ])? onLog;
 
+  /// Same contract as ApneicareSession.onProbeOff — true = probe/finger off.
+  void Function(bool fingerOff)? onProbeOff;
+
   static const MethodChannel _method = MethodChannel(kGoodSleepMethodChannel);
   static const EventChannel _events = EventChannel(kGoodSleepEventChannel);
 
@@ -80,6 +83,9 @@ class GoodSleepSession {
   DateTime? _recordingStart;
   String? selectedDeviceName;
   Future<String>? _searchInFlight;
+  bool? _lastFingerOff;
+  bool _seenNativeFingerEvent = false;
+  int _badSpo2Streak = 0;
 
   Future<bool> requestPermissions() async {
     final statuses = await [
@@ -263,7 +269,13 @@ class GoodSleepSession {
     String? spo2Path,
     String? wavePath,
     void Function(String event)? onRawEvent,
+    void Function(bool fingerOff)? onProbeOff,
   }) async {
+    this.onProbeOff = onProbeOff ?? this.onProbeOff;
+    _lastFingerOff = null;
+    _seenNativeFingerEvent = false;
+    _badSpo2Streak = 0;
+
     final dir = await getApplicationDocumentsDirectory();
     final stamp = DateTime.now().toIso8601String().replaceAll(':', '-');
     _spo2File = File(spo2Path ?? '${dir.path}/gst_spo2_$stamp.csv');
@@ -296,16 +308,60 @@ class GoodSleepSession {
   }
 
   void _listenRealTimeData(String realTimeData) {
+    if (realTimeData.startsWith('fingerOut,')) {
+      _seenNativeFingerEvent = true;
+      final raw = realTimeData.substring('fingerOut,'.length);
+      final off = _parseFingerOutFlag(raw);
+      if (off != null) _emitProbeOff(off);
+      return;
+    }
     if (realTimeData.contains('waveData')) {
       final waveData = realTimeData.split('waveData,').last;
       _waveSink?.write('$waveData\n');
       waveRowCount++;
     } else if (realTimeData.contains('spo2Data')) {
       final spoTwoData = realTimeData.split('spo2Data,').last;
+      // Fallback when native fingerOut never arrives (legacy Sleepcare heuristic).
+      if (!_seenNativeFingerEvent) {
+        _updateProbeFromSpo2Heuristic(spoTwoData);
+      }
       if (spoTwoData.contains('null')) return;
       _spo2Sink?.write('$spoTwoData\n');
       spo2RowCount++;
     }
+  }
+
+  /// Contec fingerOut / iOS `state`: non-zero / "1" / "true" / "off" → probe off.
+  bool? _parseFingerOutFlag(String raw) {
+    final t = raw.trim().toLowerCase();
+    if (t.isEmpty) return null;
+    if (t == '1' || t == 'true' || t == 'off' || t == 'yes') return true;
+    if (t == '0' || t == 'false' || t == 'on' || t == 'no') return false;
+    final n = int.tryParse(t);
+    if (n != null) return n != 0;
+    return null;
+  }
+
+  /// Old Sleepcare AUS: several empty/0/-1 SpO2 samples ⇒ finger out.
+  void _updateProbeFromSpo2Heuristic(String spoTwoData) {
+    final bad = spoTwoData.contains('null') ||
+        spoTwoData.split(',').any((part) {
+          final t = part.trim();
+          return t.isEmpty || t == '0' || t == '-1';
+        });
+    if (bad) {
+      _badSpo2Streak++;
+      if (_badSpo2Streak >= 5) _emitProbeOff(true);
+    } else {
+      _badSpo2Streak = 0;
+      _emitProbeOff(false);
+    }
+  }
+
+  void _emitProbeOff(bool off) {
+    if (_lastFingerOff == off) return;
+    _lastFingerOff = off;
+    onProbeOff?.call(off);
   }
 
   Future<void> stopRecordingSilent() async {
