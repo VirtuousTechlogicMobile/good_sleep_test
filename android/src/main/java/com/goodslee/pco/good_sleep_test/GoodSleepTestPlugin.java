@@ -58,6 +58,8 @@ public class GoodSleepTestPlugin
     private BluetoothAdapter bluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
     private ContecSdk sdk;
     private BluetoothDevice foundDevice;
+    /** Last Contec fingerOut flag pushed to Flutter (null = none yet). */
+    private Integer lastFingerOutEmitted;
     private String foundDeviceInfo;
     private boolean isConnected = false;
     private MethodChannel.Result pendingResult;
@@ -133,8 +135,10 @@ public class GoodSleepTestPlugin
             result.error("NO_ACTIVITY", "Plugin not attached to an Activity", null);
             return;
         }
-
         requestRuntimePermissions();
+        // Do not requestRuntimePermissions() on every call — that pops system
+        // sheets mid-scan. Dart gates permissions before BLE; search/connect
+        // still use checkBluetoothPermission() / enable-BT when needed.
 
         switch (call.method) {
             case "startSearch":
@@ -272,6 +276,7 @@ public class GoodSleepTestPlugin
     }
 
     private void startRealtime() {
+        lastFingerOutEmitted = null;
         new Thread(() -> sdk.startRealtime(new RealtimeCallback() {
             @Override
             public void onFail(int errorCode) {
@@ -282,6 +287,11 @@ public class GoodSleepTestPlugin
                 mainHandler.post(() -> {
                     if (eventSink != null) {
                         eventSink.success("waveData," + waveData);
+                        // Contec: fingerOut != 0 → probe off (same signal Sense exposes via BLE bit).
+                        if (lastFingerOutEmitted == null || lastFingerOutEmitted != fingerOut) {
+                            lastFingerOutEmitted = fingerOut;
+                            eventSink.success("fingerOut," + fingerOut);
+                        }
                     }
                 });
             }
