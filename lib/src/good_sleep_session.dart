@@ -85,7 +85,9 @@ class GoodSleepSession {
   Future<String>? _searchInFlight;
   bool? _lastFingerOff;
   bool _seenNativeFingerEvent = false;
+  bool _sawAnyRealtimePacket = false;
   int _badSpo2Streak = 0;
+  int _realtimeLogBudget = 0;
 
   Future<bool> requestPermissions() async {
     final statuses = await [
@@ -128,6 +130,10 @@ class GoodSleepSession {
         }
         onLog?.call('event', 'device_found', name);
       }
+    } else if (call.method == 'REALTIME_DATA') {
+      // iOS primary path — native also mirrors to EventChannel when sink exists.
+      final text = call.arguments?.toString() ?? '';
+      if (text.isNotEmpty) _listenRealTimeData(text);
     } else if (call.method == 'ERROR' || call.method == 'CONNECT-ERROR') {
       onLog?.call('error', call.method, call.arguments?.toString() ?? '');
     }
@@ -169,9 +175,13 @@ class GoodSleepSession {
     return future;
   }
 
-  /// Stop discovery only while a scan is actually running.
-  Future<String> stopSearch() async {
-    if (phase != GoodSleepSessionPhase.scanning && _searchInFlight == null) {
+  /// Stop discovery. Use [force] after connect/before realtime — native scan can
+  /// still be running even when [phase] is already connected (Android permission
+  /// races), and Contec then returns "The other function is running."
+  Future<String> stopSearch({bool force = false}) async {
+    if (!force &&
+        phase != GoodSleepSessionPhase.scanning &&
+        _searchInFlight == null) {
       onLog?.call('warn', 'stop_search_skipped', 'phase=$phase');
       return 'stop_skipped';
     }
@@ -268,13 +278,20 @@ class GoodSleepSession {
   Future<({String spo2Path, String wavePath})> startRealtimeRecording({
     String? spo2Path,
     String? wavePath,
-    void Function(String event)? onRawEvent,
     void Function(bool fingerOff)? onProbeOff,
   }) async {
+    _active = this;
     this.onProbeOff = onProbeOff ?? this.onProbeOff;
     _lastFingerOff = null;
     _seenNativeFingerEvent = false;
+    _sawAnyRealtimePacket = false;
     _badSpo2Streak = 0;
+    _realtimeLogBudget = 8;
+
+    // Clear leftover BLE scan before realtime (iOS Contec is single-op).
+    try {
+      await stopSearch(force: true);
+    } catch (_) {}
 
     final dir = await getApplicationDocumentsDirectory();
     final stamp = DateTime.now().toIso8601String().replaceAll(':', '-');
@@ -295,24 +312,89 @@ class GoodSleepSession {
     waveRowCount = 0;
     _recordingStart = DateTime.now();
 
-    await _eventSub?.cancel();
-    _eventSub = _events.receiveBroadcastStream().listen((event) {
-      final text = event?.toString() ?? '';
-      onRawEvent?.call(text);
-      _listenRealTimeData(text);
-    });
+    // Android: EventChannel. iOS: MethodChannel REALTIME_DATA.
+    if (!Platform.isIOS) {
+      await _bindRealtimeEventStream();
+    }
 
-    await _invoke('startRealtimeData');
+    // Sleepcare overnight: Value|Wave once. If iOS stays silent, retry Value-only
+    // (safe API) so spo2 + probe heuristic still reach Flutter.
+    await _invoke('startRealtimeData', {'valueOnly': false});
+    // iOS native ends then starts after ~0.4s settle — wait past that.
+    final gotPacket = await _waitForFirstRealtimePacket(
+      Duration(seconds: Platform.isIOS ? 4 : 3),
+    );
+    if (!gotPacket) {
+      onLog?.call(
+        'warn',
+        'realtime_silent_retry',
+        Platform.isIOS
+            ? 'No spo2/wave within 4s; stop + Value-only startRealtimeData'
+            : 'No spo2/wave within 3s; stop + startRealtimeData',
+      );
+      try {
+        await _invoke('stopRealtimeData');
+      } catch (_) {}
+      if (!Platform.isIOS) {
+        await _bindRealtimeEventStream();
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      _sawAnyRealtimePacket = false;
+      await _invoke('startRealtimeData', {
+        'valueOnly': Platform.isIOS,
+      });
+      await _waitForFirstRealtimePacket(
+        Duration(seconds: Platform.isIOS ? 4 : 3),
+      );
+    }
+
     phase = GoodSleepSessionPhase.recording;
     return (spo2Path: _spo2File!.path, wavePath: _waveFile!.path);
   }
 
+  Future<void> _bindRealtimeEventStream() async {
+    await _eventSub?.cancel();
+    _eventSub = null;
+    // Listen BEFORE native start so iOS EventChannel onListen sets eventSink
+    // prior to the first SpO2 callback (otherwise packets are dropped).
+    _eventSub = _events.receiveBroadcastStream().listen(
+      (event) {
+        final text = event?.toString() ?? '';
+        _listenRealTimeData(text);
+      },
+      onError: (Object e, StackTrace st) {
+        onLog?.call('error', 'realtime_stream_error', '$e');
+      },
+      onDone: () {
+        onLog?.call('warn', 'realtime_stream_done', 'EventChannel closed');
+      },
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 80));
+  }
+
+  Future<bool> _waitForFirstRealtimePacket(Duration timeout) async {
+    final deadline = DateTime.now().add(timeout);
+    while (DateTime.now().isBefore(deadline)) {
+      if (_sawAnyRealtimePacket) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+    }
+    return _sawAnyRealtimePacket;
+  }
+
   void _listenRealTimeData(String realTimeData) {
+    _sawAnyRealtimePacket = true;
+    if (_realtimeLogBudget > 0) {
+      _realtimeLogBudget--;
+      onLog?.call('event', 'realtime_packet', realTimeData);
+    }
     if (realTimeData.startsWith('fingerOut,')) {
-      _seenNativeFingerEvent = true;
       final raw = realTimeData.substring('fingerOut,'.length);
       final off = _parseFingerOutFlag(raw);
-      if (off != null) _emitProbeOff(off);
+      // Only suppress spo2 heuristic after a *parsed* native flag.
+      if (off != null) {
+        _seenNativeFingerEvent = true;
+        _emitProbeOff(off);
+      }
       return;
     }
     if (realTimeData.contains('waveData')) {
@@ -331,12 +413,24 @@ class GoodSleepSession {
     }
   }
 
-  /// Contec fingerOut / iOS `state`: non-zero / "1" / "true" / "off" → probe off.
+  /// Android: int 0/1. iOS BloodOxygen `state`: "OK" = on, "fingerOut" = off.
   bool? _parseFingerOutFlag(String raw) {
     final t = raw.trim().toLowerCase();
     if (t.isEmpty) return null;
-    if (t == '1' || t == 'true' || t == 'off' || t == 'yes') return true;
-    if (t == '0' || t == 'false' || t == 'on' || t == 'no') return false;
+    if (t == '1' ||
+        t == 'true' ||
+        t == 'off' ||
+        t == 'yes' ||
+        t == 'fingerout') {
+      return true;
+    }
+    if (t == '0' ||
+        t == 'false' ||
+        t == 'on' ||
+        t == 'no' ||
+        t == 'ok') {
+      return false;
+    }
     final n = int.tryParse(t);
     if (n != null) return n != 0;
     return null;
