@@ -374,8 +374,9 @@ static NSInteger GSTRealtimeNativeLogBudget;
 - (void)contec_getError:(NSDictionary *)dicError {
   NSLog(@"GoodSleepTestPlugin contec_getError: %@", dicError);
   [self failBatteryResult:@"Get Battery Failed"];
-  // Do not fail an in-flight delete on generic SDK errors during connect —
-  // timeout still releases deleteResult. Surface error to Dart for logging.
+  // After stopRealtime, delete often errors ("busy" / not started). Release
+  // Flutter immediately — do not wait for the 8s delete timeout.
+  [self failDeleteResult:@"Delete Data Failed"];
   [self.methodChannel invokeMethod:@"CONNECT-ERROR"
                          arguments:[dicError description]];
 }
