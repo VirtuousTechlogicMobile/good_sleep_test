@@ -15,6 +15,8 @@
 @property(nonatomic, strong) CBPeripheral *selectedPeripheral;
 @property(nonatomic, strong) CBPeripheral *connectingPeripheral;
 @property(nonatomic, copy) FlutterResult pendingResult;
+@property(nonatomic, copy) FlutterResult batteryResult;
+@property(nonatomic, assign) NSInteger batteryRequestToken;
 @property(nonatomic, assign) BOOL isConnected;
 @end
 
@@ -35,6 +37,57 @@
   instance.c_SDK = [[ContecBluetoothSDK alloc] init];
   instance.c_SDK.delegate = instance;
   instance.devices = [NSMutableArray array];
+}
+
+- (void)failBatteryResult:(NSString *)message {
+  if (!self.batteryResult) return;
+  FlutterResult result = self.batteryResult;
+  self.batteryResult = nil;
+  self.batteryRequestToken += 1;
+  result(message ?: @"Get Battery Failed");
+}
+
+- (void)queryBatteryWithResult:(FlutterResult)result {
+  // Same gate as sleepcareflutter: need the Contec peripheral; do not require
+  // isConnected (connectDevice replies before didConnectPeripheral).
+  if (self.connectingPeripheral == nil) {
+    result(@"Get Battery Failed");
+    return;
+  }
+
+  // Supersede any in-flight battery request so FlutterResult is only used once.
+  [self failBatteryResult:@"Get Battery Failed"];
+
+  self.batteryResult = [result copy];
+  const NSInteger token = ++self.batteryRequestToken;
+  [self.c_SDK queryBatteryPowerFromPeripheral:self.connectingPeripheral];
+
+  __weak typeof(self) weakSelf = self;
+  dispatch_after(
+      dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+      dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        if (strongSelf.batteryRequestToken != token) return;
+        [strongSelf failBatteryResult:@"Get Battery Failed"];
+      });
+}
+
+- (void)completeBatteryResult:(id)batteryObj {
+  if (!self.batteryResult) return;
+  FlutterResult result = self.batteryResult;
+  self.batteryResult = nil;
+  self.batteryRequestToken += 1;
+
+  if ([batteryObj isKindOfClass:[NSNumber class]]) {
+    result(batteryObj);
+    return;
+  }
+  if (batteryObj == nil) {
+    result(@"Get Battery Failed");
+    return;
+  }
+  result([NSString stringWithFormat:@"%@", batteryObj]);
 }
 
 - (FlutterError *)onListenWithArguments:(id)arguments
@@ -83,7 +136,11 @@
     }
     result(@"Realtime Recording Stopped");
   } else if ([method isEqualToString:@"getBattery"]) {
-    result(@"0");
+    // Match sleepcareflutter: query SDK, reply from contec_getOperateResult.
+    if (self.pendingResult == result) {
+      self.pendingResult = nil;
+    }
+    [self queryBatteryWithResult:result];
   } else if ([method isEqualToString:@"deleteData"]) {
     if (self.connectingPeripheral) {
       [self.c_SDK peripheral:self.connectingPeripheral
@@ -155,6 +212,7 @@
     didDisconnectPeripheral:(CBPeripheral *)peripheral
                       error:(NSError *)error {
   self.isConnected = NO;
+  [self failBatteryResult:@"Get Battery Failed"];
   [self.methodChannel invokeMethod:@"ERROR" arguments:@"disconnect_dialog"];
 }
 
@@ -164,9 +222,14 @@
 }
 
 - (void)contec_getOperateResult:(NSDictionary *)dicOperateResult {
+  // Sleepcare iOS: BatteryPower key from queryBatteryPowerFromPeripheral.
+  if (!self.batteryResult) return;
+  if (dicOperateResult[@"BatteryPower"] == nil) return;
+  [self completeBatteryResult:dicOperateResult[@"BatteryPower"]];
 }
 
 - (void)contec_getError:(NSDictionary *)dicError {
+  [self failBatteryResult:@"Get Battery Failed"];
   [self.methodChannel invokeMethod:@"CONNECT-ERROR"
                          arguments:[dicError description]];
 }
