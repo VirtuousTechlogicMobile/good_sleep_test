@@ -267,9 +267,28 @@ class GoodSleepSession {
     }
   }
 
+  /// Clears onboard SpO2 flash. Hard-capped so a stuck native delete cannot
+  /// freeze cancel/finish (and hold [_invokeGate] forever).
   Future<String> deleteData() async {
-    final res = await _invoke('deleteData');
-    return res?.toString() ?? '';
+    final previous = _invokeGate;
+    final gate = Completer<void>();
+    _invokeGate = gate.future;
+    await previous;
+    try {
+      onLog?.call('event', 'native_invoke', 'deleteData', {'args': null});
+      final res = await _method
+          .invokeMethod<dynamic>('deleteData')
+          .timeout(const Duration(seconds: 5));
+      return res?.toString() ?? '';
+    } on TimeoutException {
+      onLog?.call('warn', 'native_invoke_error', 'deleteData: timeout');
+      return 'delete_timeout';
+    } catch (e) {
+      onLog?.call('warn', 'native_invoke_error', 'deleteData: $e');
+      return 'delete_failed';
+    } finally {
+      gate.complete();
+    }
   }
 
   Future<dynamic> getBattery() => _invoke('getBattery');
