@@ -135,13 +135,13 @@ public class GoodSleepTestPlugin
             result.error("NO_ACTIVITY", "Plugin not attached to an Activity", null);
             return;
         }
-        requestRuntimePermissions();
-        // Do not requestRuntimePermissions() on every call — that pops system
-        // sheets mid-scan. Dart gates permissions before BLE; search/connect
-        // still use checkBluetoothPermission() / enable-BT when needed.
+        // Do NOT requestRuntimePermissions() on every call — that pops sheets
+        // mid-connect and onRequestPermissionsResult restarts startSearch while
+        // already connected (scan leak during battery/delete/realtime).
 
         switch (call.method) {
             case "startSearch":
+                requestRuntimePermissions();
                 if (checkBluetoothPermission()) {
                     foundDevice = null;
                     foundDeviceInfo = null;
